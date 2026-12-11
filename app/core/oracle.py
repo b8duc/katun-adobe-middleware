@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import hmac
 import logging
+import os
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Optional
+from pathlib import Path
+from typing import Iterator, Optional
 
 import oracledb
 
@@ -19,10 +24,15 @@ _last_attempt: dict[str, float] = {}
 _last_error: dict[str, Optional[str]] = {}
 _current: ContextVar[str] = ContextVar("oracle_connection", default="primary")
 TCP_CONNECT_TIMEOUT = 5.0
-# Each failed attempt is a failed logon on the IFS account; keep retries sparse
-# so a wrong password cannot lock it (ORA-28000).
+# Network errors and a locked account (ORA-28000) are retried every minute:
+# a logon on a locked account does not count as another failed logon.
 RETRY_SECONDS = 60.0
-RETRY_SECONDS_BAD_LOGON = 300.0
+# A wrong password (ORA-01017) is NOT retried. Every attempt counts toward the
+# IFS lockout, and uvicorn runs several worker processes, so the first failure
+# writes a marker that all workers share. Logons stay stopped until the
+# password in .env changes (and the service restarts) or the marker is deleted.
+BAD_LOGON_CODE = "ORA-01017"
+GUARD_DIR = Path(os.environ.get("ORACLE_GUARD_DIR") or Path(__file__).resolve().parents[2] / "var" / "oracle-guard")
 
 
 class OracleUnavailable(RuntimeError):
@@ -101,33 +111,102 @@ def create_pool(name: str = "primary", settings: Optional[Settings] = None) -> o
     return pool
 
 
+def _fingerprint(target: dict) -> str:
+    """Identifies one user/password/database combination without storing the password."""
+    raw = "\0".join(str(target[k]) for k in ("user", "password", "host", "port", "service"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _marker_path(name: str) -> Path:
+    return GUARD_DIR / f"{name}.bad-logon"
+
+
+@contextmanager
+def _logon_lock(name: str) -> Iterator[None]:
+    """One logon attempt at a time across all worker processes."""
+    GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    with open(GUARD_DIR / f"{name}.lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _blocked_message(name: str) -> str:
+    return (
+        f"{BAD_LOGON_CODE} earlier with this password; logons to Oracle {name} are stopped so the "
+        f"IFS account does not lock. Fix the password in .env and restart, or delete {_marker_path(name)}."
+    )
+
+
+def _bad_logon_blocked(name: str, fingerprint: str) -> bool:
+    """True if this exact login already failed. A changed login clears the old marker."""
+    marker = _marker_path(name)
+    try:
+        recorded = marker.read_text().strip()
+    except FileNotFoundError:
+        return False
+    if recorded == fingerprint:
+        return True
+    marker.unlink(missing_ok=True)
+    logger.info("Oracle %s login changed since the last %s; logons allowed again", name, BAD_LOGON_CODE)
+    return False
+
+
+def _record_bad_logon(name: str, fingerprint: str) -> None:
+    marker = _marker_path(name)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(fingerprint + "\n")
+
+
 def try_create_pool(name: str = "primary", settings: Optional[Settings] = None) -> bool:
-    """Create one pool if possible; never raises. Respects the retry backoff."""
+    """Create one pool if possible; never raises.
+
+    A wrong password stops all further logons (see BAD_LOGON_CODE). Other errors,
+    including a locked account, are retried at most every RETRY_SECONDS.
+    """
     settings = settings or get_settings()
     if name == "secondary" and not settings.oracle2_enabled():
         return False
     with _lock:
         if name in _pools:
             return True
-        last_error = _last_error.get(name)
-        wait = RETRY_SECONDS_BAD_LOGON if last_error and "ORA-01017" in last_error else RETRY_SECONDS
+        fingerprint = _fingerprint(settings.connection(name))
         last_attempt = _last_attempt.get(name, 0.0)
-        if last_attempt and time.monotonic() - last_attempt < wait:
+        if last_attempt and time.monotonic() - last_attempt < RETRY_SECONDS:
             return False
-        _last_attempt[name] = time.monotonic()
         try:
-            create_pool(name, settings)
-            _last_error[name] = None
-            return True
-        except Exception as exc:  # noqa: BLE001
-            message = str(exc).splitlines()[0][:300]
-            _last_error[name] = message
-            logger.error(
-                "Oracle pool %s unavailable (next retry in %ss): %s",
-                name,
-                int(RETRY_SECONDS_BAD_LOGON if "ORA-01017" in message else RETRY_SECONDS),
-                message,
-            )
+            with _logon_lock(name):
+                # Checked under the lock: another worker may have just failed.
+                if _bad_logon_blocked(name, fingerprint):
+                    _last_error[name] = _blocked_message(name)
+                    return False
+                _last_attempt[name] = time.monotonic()
+                try:
+                    create_pool(name, settings)
+                    _last_error[name] = None
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    message = str(exc).splitlines()[0][:300]
+                    if BAD_LOGON_CODE in message:
+                        _record_bad_logon(name, fingerprint)
+                        _last_error[name] = f"{message} | {_blocked_message(name)}"
+                        logger.error("Oracle pool %s: %s", name, _last_error[name])
+                    else:
+                        _last_error[name] = message
+                        logger.error(
+                            "Oracle pool %s unavailable (next retry in %ss): %s",
+                            name,
+                            int(RETRY_SECONDS),
+                            message,
+                        )
+                    return False
+        except OSError as exc:
+            # The guard folder could not be used: do not risk a logon without it.
+            _last_error[name] = f"Oracle logon guard unavailable ({exc}); not connecting"
+            logger.error("Oracle pool %s: %s", name, _last_error[name])
             return False
 
 

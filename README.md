@@ -24,3 +24,16 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 Or via systemd: `sudo systemctl status adobe-middleware`
+
+## Oracle wrong-password guard
+
+A wrong IFS password (`ORA-01017`) is tried **once**, then logons stop, so the account cannot lock (`ORA-28000`) from retries. The first failure writes `var/oracle-guard/<primary|secondary>.bad-logon`, which holds a SHA-256 of user + password + database, never the password itself. All uvicorn workers read it, and a file lock lets only one worker log on at a time.
+
+`/health` then reports "logons to Oracle primary are stopped". To recover, do one of:
+
+- put the right password in `.env` and restart: a changed login clears the marker by itself
+- or delete the marker file and restart
+
+A locked account or a network error is still retried every 60 seconds, so the middleware reconnects by itself once IFS unlocks the account.
+
+Tests: `pip install pytest && python -m pytest -q`
