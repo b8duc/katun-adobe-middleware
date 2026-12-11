@@ -133,3 +133,82 @@ def test_four_workers_starting_together_make_one_logon(tmp_path):
         p.join(30)
         assert p.exitcode == 0
     assert attempts.read_text().count("x") == 1
+
+
+# --- An open pool whose password changed underneath it -------------------------------------
+
+class FakePool:
+    def __init__(self, error=None):
+        self.error = error
+        self.acquired = 0
+        self.closed = False
+        self.max = 4
+
+    def acquire(self):
+        self.acquired += 1
+        if self.error:
+            raise RuntimeError(self.error)
+        return "conn"
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def open_pool(monkeypatch):
+    def make(error=None):
+        pool = FakePool(error)
+        oracle._pools["primary"] = pool
+        monkeypatch.setattr(oracle, "get_settings", make_settings)
+        return pool
+    return make
+
+
+def test_open_pool_works_normally(open_pool):
+    pool = open_pool()
+    guarded = oracle.get_pool()
+    assert guarded.acquire() == "conn"
+    assert guarded.max == 4  # other pool attributes pass through
+
+
+def test_wrong_password_on_new_connection_stops_and_drops_pool(open_pool, monkeypatch):
+    pool = open_pool(BAD)
+    with pytest.raises(oracle.OracleUnavailable, match="are stopped"):
+        oracle.get_pool().acquire()
+    assert pool.closed and "primary" not in oracle._pools
+    assert oracle._marker_path("primary").exists()
+
+    # The next request must not log on again, even after the retry timer.
+    calls = []
+    monkeypatch.setattr(oracle, "create_pool", fail_with(BAD, calls))
+    oracle._last_attempt.clear()
+    with pytest.raises(oracle.OracleUnavailable, match="are stopped"):
+        oracle.get_pool()
+    assert calls == [] and pool.acquired == 1
+
+
+def test_other_errors_on_acquire_pass_through(open_pool):
+    pool = open_pool("DPY-4011: the database or network closed the connection")
+    with pytest.raises(RuntimeError, match="DPY-4011"):
+        oracle.get_pool().acquire()
+    assert not pool.closed and "primary" in oracle._pools
+    assert not oracle._marker_path("primary").exists()
+
+
+def test_marker_from_another_worker_stops_this_pool_before_any_logon(open_pool):
+    pool = open_pool()
+    guarded = oracle.get_pool()
+    # Another worker records the wrong password for the same login.
+    oracle.GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    oracle._record_bad_logon("primary", oracle._fingerprint(make_settings().connection("primary")))
+    with pytest.raises(oracle.OracleUnavailable, match="are stopped"):
+        guarded.acquire()
+    assert pool.acquired == 0 and pool.closed
+
+
+def test_marker_for_an_old_password_does_not_stop_open_pool(open_pool):
+    pool = open_pool()
+    oracle.GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    oracle._record_bad_logon("primary", oracle._fingerprint(make_settings("old").connection("primary")))
+    assert oracle.get_pool().acquire() == "conn"
+    assert not oracle._marker_path("primary").exists()

@@ -156,6 +156,7 @@ def _bad_logon_blocked(name: str, fingerprint: str) -> bool:
 
 def _record_bad_logon(name: str, fingerprint: str) -> None:
     marker = _marker_path(name)
+    marker.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(fingerprint + "\n")
@@ -210,7 +211,58 @@ def try_create_pool(name: str = "primary", settings: Optional[Settings] = None) 
             return False
 
 
-def get_pool() -> oracledb.ConnectionPool:
+def _drop_pool(name: str) -> None:
+    """Forget this worker's pool so it opens no new connections."""
+    with _lock:
+        pool = _pools.pop(name, None)
+    if pool is not None:
+        try:
+            pool.close()
+        except Exception:  # noqa: BLE001  (busy connections: let them finish and be freed)
+            pass
+
+
+class GuardedPool:
+    """A pool whose acquire() stops all logons after a wrong password.
+
+    An open pool keeps working after the IFS password changes, but every new
+    connection it opens (more traffic, a dropped connection) logs on with the
+    old password. Without this, each worker would keep failing and lock the account.
+    """
+
+    def __init__(self, name: str, pool: oracledb.ConnectionPool, settings: Settings):
+        self._name = name
+        self._pool = pool
+        self._settings = settings
+
+    def acquire(self, *args, **kwargs):
+        name = self._name
+        fingerprint = _fingerprint(self._settings.connection(name))
+        # Another worker may have hit the wrong password: stop here too.
+        if _marker_path(name).exists() and _bad_logon_blocked(name, fingerprint):
+            _drop_pool(name)
+            _last_error[name] = _blocked_message(name)
+            raise OracleUnavailable(f"Oracle {name} unavailable: {_last_error[name]}")
+        try:
+            return self._pool.acquire(*args, **kwargs)
+        except Exception as exc:
+            message = str(exc).splitlines()[0][:300]
+            if BAD_LOGON_CODE not in message:
+                raise
+            try:
+                _record_bad_logon(name, fingerprint)
+            except OSError as marker_exc:
+                logger.error("Oracle %s: could not write the logon guard marker: %s", name, marker_exc)
+            _drop_pool(name)
+            _last_error[name] = f"{message} | {_blocked_message(name)}"
+            logger.error("Oracle pool %s: %s", name, _last_error[name])
+            raise OracleUnavailable(f"Oracle {name} unavailable: {_last_error[name]}") from exc
+
+    def __getattr__(self, item):
+        return getattr(self._pool, item)
+
+
+def get_pool() -> GuardedPool:
     name = _current.get()
     settings = get_settings()
     if name == "secondary" and not settings.oracle2_enabled():
@@ -220,7 +272,13 @@ def get_pool() -> oracledb.ConnectionPool:
         raise OracleUnavailable(
             f"Oracle {name} unavailable: {_last_error.get(name) or 'pool not initialized'}"
         )
-    return _pools[name]
+    try:
+        return GuardedPool(name, _pools[name], settings)
+    except KeyError:
+        # Dropped by another thread after a wrong password.
+        raise OracleUnavailable(
+            f"Oracle {name} unavailable: {_last_error.get(name) or 'pool closed'}"
+        ) from None
 
 
 def current_read_only() -> bool:

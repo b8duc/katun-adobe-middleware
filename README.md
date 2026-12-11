@@ -27,7 +27,7 @@ Or via systemd: `sudo systemctl status adobe-middleware`
 
 ## Oracle wrong-password guard
 
-A wrong IFS password (`ORA-01017`) is tried **once**, then logons stop, so the account cannot lock (`ORA-28000`) from retries. The first failure writes `var/oracle-guard/<primary|secondary>.bad-logon`, which holds a SHA-256 of user + password + database, never the password itself. All uvicorn workers read it, and a file lock lets only one worker log on at a time.
+A wrong IFS password (`ORA-01017`) is tried **once**, then logons stop, so the account cannot lock (`ORA-28000`) from retries. This covers opening the pool, and also new connections from a pool that is already open, e.g. when Katun changes the password while the middleware is running. The first failure writes `var/oracle-guard/<primary|secondary>.bad-logon`, which holds a SHA-256 of user + password + database, never the password itself. All uvicorn workers read it, and a file lock lets only one worker log on at a time.
 
 `/health` then reports "logons to Oracle primary are stopped". To recover, do one of:
 
